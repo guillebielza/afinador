@@ -101,6 +101,8 @@ main {
 #gauge .tick.major { stroke: var(--muted); stroke-width: 3; }
 #gauge .lbl { fill: var(--muted); font: 600 11px var(--font); text-anchor: middle; }
 #gauge .zone { stroke: var(--ok); stroke-width: 10; fill: none; opacity: .25; stroke-linecap: round; }
+#needle { transition: opacity .3s; }
+body[data-state="idle"] #needle { opacity: .15; }
 #needle line { stroke: var(--muted); stroke-width: 4; stroke-linecap: round; transition: stroke .2s; }
 #needle circle { fill: var(--fg); }
 body[data-state="ok"] #needle line { stroke: var(--ok); }
@@ -155,8 +157,23 @@ body[data-state="far"] #hint { color: var(--bad); }
   letter-spacing: .08em;
   text-transform: uppercase;
   color: var(--muted);
+  align-items: center;
   margin-bottom: 8px;
 }
+#mode {
+  font: inherit;
+  letter-spacing: inherit;
+  text-transform: inherit;
+  color: inherit;
+  background: none;
+  border: 0;
+  border-radius: 6px;
+  padding: 6px 0 6px 12px;
+  margin: -6px 0;
+}
+#mode:not(:disabled) { color: var(--brass); font-weight: 700; cursor: pointer; }
+#mode:focus-visible { outline: 3px solid var(--brass); outline-offset: 2px; }
+#tip { margin: -2px 0 8px; font-size: 13px; color: var(--muted); }
 #strings {
   display: grid;
   grid-template-columns: repeat(6, 1fr);
@@ -175,12 +192,27 @@ body[data-state="far"] #hint { color: var(--bad); }
   gap: 2px;
   cursor: pointer;
   transition: border-color .15s, background .15s;
+  position: relative;
+  touch-action: manipulation;
+  -webkit-touch-callout: none;
 }
 #strings button b { font-size: 22px; }
 #strings button small { font-size: 11px; color: var(--muted); }
+#strings button .check {
+  position: absolute;
+  top: 3px;
+  right: 5px;
+  font: 700 12px var(--font);
+  color: var(--ok);
+  opacity: 0;
+  transform: scale(.4);
+  transition: opacity .2s, transform .2s;
+}
+#strings button.tuned { border-color: var(--ok); }
+#strings button.tuned .check { opacity: 1; transform: none; }
 #strings button.near { border-color: var(--brass); }
 #strings button.locked { border-color: var(--brass); background: var(--brass); color: var(--bg); }
-#strings button.locked small { color: var(--bg); }
+#strings button.locked small, #strings button.locked .check { color: var(--bg); }
 #strings button:focus-visible, #start:focus-visible, #play:focus-visible { outline: 3px solid var(--brass); outline-offset: 2px; }
 
 #play {
@@ -196,6 +228,7 @@ body[data-state="far"] #hint { color: var(--bad); }
   transition: border-color .15s;
 }
 #play[aria-pressed="true"] { border-color: var(--brass); }
+#play.done { background: var(--ok); border-color: var(--ok); color: var(--bg); }
 body.playing #start { display: none; }
 
 #start {
@@ -247,7 +280,8 @@ body.playing #start { display: none; }
 </main>
 
 <footer>
-  <div class="strings-head"><span id="tuning-name">Cuerdas</span><span id="mode">Automático</span></div>
+  <div class="strings-head"><span id="tuning-name">Cuerdas</span><button type="button" id="mode" disabled>Automático</button></div>
+  <p id="tip" hidden></p>
   <div id="strings"></div>
   <button type="button" id="play" aria-pressed="false">▶ Escuchar las cuerdas</button>
 </footer>
@@ -312,8 +346,12 @@ function polar(angleDeg, r) {
 })();
 
 // ---------- Botones de cuerdas ----------
+// Toque: fijar o soltar la cuerda. Pulsación larga: oír esa cuerda bien afinada.
 let locked = null; // índice de cuerda fijada, o null = automático
 let stringBtns = [];
+const tuned = new Set(); // cuerdas que ya se han quedado afinadas
+const LONG_PRESS = 450;  // ms
+
 function buildStrings() {
   const box = $('strings');
   box.textContent = '';
@@ -322,18 +360,86 @@ function buildStrings() {
     const b = document.createElement('button');
     b.type = 'button';
     b.id = 'string-' + s.n;
-    b.innerHTML = `<b>${NOTES[s.midi % 12]}</b><small>${s.n}ª · ${SOL[s.midi % 12]}</small>`;
-    b.setAttribute('aria-label', `Cuerda ${s.n}, ${SOL[s.midi % 12]}`);
+    b.innerHTML = `<b>${NOTES[s.midi % 12]}</b><small>${s.n}ª · ${SOL[s.midi % 12]}</small><i class="check" aria-hidden="true">✓</i>`;
+    let timer = 0, longFired = false, x0 = 0, y0 = 0;
+    const cancel = () => clearTimeout(timer);
+    b.addEventListener('pointerdown', e => {
+      longFired = false;
+      x0 = e.clientX; y0 = e.clientY;
+      cancel();
+      timer = setTimeout(() => { longFired = true; learn('listen'); playNotes([i]); }, LONG_PRESS);
+    });
+    b.addEventListener('pointermove', e => { if (Math.hypot(e.clientX - x0, e.clientY - y0) > 10) cancel(); });
+    b.addEventListener('pointerup', cancel);
+    b.addEventListener('pointerleave', cancel);
+    b.addEventListener('pointercancel', cancel);
+    b.addEventListener('contextmenu', e => e.preventDefault());
     b.addEventListener('click', () => {
-      locked = locked === i ? null : i;
-      stringBtns.forEach((x, j) => x.classList.toggle('locked', j === locked));
-      $('mode').textContent = locked === null ? 'Automático' : `Fijada: ${STRINGS[locked].n}ª cuerda`;
+      if (longFired) { longFired = false; return; }
+      setLocked(locked === i ? null : i);
       if (!running) start();
     });
     box.appendChild(b);
     return b;
   });
+  labelStrings();
 }
+
+function labelStrings() {
+  stringBtns.forEach((b, i) => {
+    const s = STRINGS[i];
+    b.classList.toggle('tuned', tuned.has(i));
+    b.setAttribute('aria-label',
+      `Cuerda ${s.n}, ${SOL[s.midi % 12]}${tuned.has(i) ? ', afinada' : ''}. Mantén pulsada para oírla`);
+  });
+  refreshPlay();
+}
+
+function setLocked(i) {
+  locked = i;
+  if (i !== null) learn('lock');
+  stringBtns.forEach((x, j) => x.classList.toggle('locked', j === locked));
+  const m = $('mode');
+  m.disabled = locked === null;
+  m.textContent = locked === null ? 'Automático' : `Fijada: ${STRINGS[locked].n}ª ✕`;
+  m.setAttribute('aria-label', locked === null ? 'Modo automático' : 'Soltar la cuerda y volver a automático');
+}
+$('mode').addEventListener('click', () => setLocked(null));
+
+function markTuned(i, on) {
+  if (tuned.has(i) === on) return;
+  if (on) tuned.add(i); else tuned.delete(i);
+  labelStrings();
+}
+
+// Vibración (solo Android; el iPhone no la permite desde una web)
+function buzz(pattern) {
+  try { navigator.vibrate?.(pattern); } catch (e) {}
+}
+
+// Ayuda: cada parte desaparece en cuanto has usado ese gesto (o tras unas cuantas aperturas)
+const learned = { lock: false, listen: false, views: 0 };
+try { Object.assign(learned, JSON.parse(localStorage.getItem('learned') || '{}')); } catch (e) {}
+learned.views++;
+saveLearned();
+function saveLearned() {
+  try { localStorage.setItem('learned', JSON.stringify(learned)); } catch (e) {}
+}
+function learn(k) {
+  if (learned[k]) return;
+  learned[k] = true;
+  saveLearned();
+  showTip();
+}
+function showTip() {
+  const parts = [];
+  if (!learned.lock) parts.push('toca una cuerda para fijarla');
+  if (!learned.listen) parts.push('mantenla pulsada para oírla');
+  const text = parts.join(' · ');
+  $('tip').hidden = !text || learned.views > 6;
+  $('tip').textContent = text.charAt(0).toUpperCase() + text.slice(1);
+}
+showTip();
 
 // ---------- Instrumento (se recuerda para la próxima vez) ----------
 function setInstrument(name) {
@@ -344,17 +450,16 @@ function setInstrument(name) {
     b.setAttribute('aria-pressed', b.dataset.inst === name));
   $('tuning-name').textContent = INSTRUMENTS[name].label;
   stopStrings();
-  locked = null;
-  currentTarget = null;
-  $('mode').textContent = 'Automático';
+  tuned.clear();
   buildStrings();
+  setLocked(null);
   clearNote();
-  $('play').textContent = playLabel();
 }
 
 function clearNote() {
   idle();
   currentTarget = null;
+  shownCents = needleCents = 0;
   stringBtns.forEach(b => b.classList.remove('near'));
   $('note').textContent = '–';
   $('octave').textContent = '';
@@ -594,8 +699,8 @@ function loop(now) {
   const db = 20 * Math.log10(level || 1e-9);
   meterFill.style.width = Math.max(0, Math.min(1, (db + 70) / 55)) * 100 + '%';
   // Aguja suavizada
-  const target = document.body.dataset.state === 'idle' ? 0 : shownCents;
-  needleCents += (target - needleCents) * 0.22;
+  // Sin sonido la aguja se queda donde estaba, atenuada: volver al centro parecería «afinada»
+  if (document.body.dataset.state !== 'idle') needleCents += (shownCents - needleCents) * 0.22;
   const ang = Math.max(-1, Math.min(1, needleCents / RANGE)) * MAX_ANGLE;
   $('needle').setAttribute('transform', `rotate(${ang} ${CX} ${CY})`);
 }
@@ -617,8 +722,9 @@ function update(f) {
   if (currentTarget !== si) showString(si);
 
   const abs = Math.abs(cents);
+  trackTuning(si, abs, performance.now());
   let state, hint;
-  if (abs <= IN_TUNE) { state = 'ok'; hint = '¡Afinada!'; }
+  if (abs <= IN_TUNE) { state = 'ok'; hint = okFired ? '¡Afinada! ✓' : '¡Afinada!'; }
   else if (abs > RANGE) { state = 'far'; hint = cents < 0 ? 'Muy grave: tensa la cuerda ↑' : 'Muy aguda: afloja la cuerda ↓'; }
   else if (cents < 0) { state = 'low'; hint = 'Tensa un poco ↑'; }
   else { state = 'high'; hint = 'Afloja un poco ↓'; }
@@ -629,6 +735,29 @@ function update(f) {
   const sign = cents > 0 ? '+' : '';
   $('readout').textContent =
     `${f.toFixed(1)} Hz · ${sign}${Math.round(cents)} cents · suena ${NOTES[((heard % 12) + 12) % 12]}${Math.floor(heard / 12) - 1}`;
+}
+
+// Una cuerda cuenta como afinada si se mantiene en verde un momento
+// (no basta con pasar por el centro), y deja de contar si se queda claramente desafinada.
+const HOLD_OK = 800, HOLD_OFF = 1200, OFF_CENTS = 15;
+let trackString = -1, okSince = 0, offSince = 0, okFired = false;
+function trackTuning(si, abs, t) {
+  if (si !== trackString) { trackString = si; okSince = offSince = 0; okFired = false; }
+  if (abs <= IN_TUNE) {
+    offSince = 0;
+    if (!okSince) okSince = t;
+    if (!okFired && t - okSince >= HOLD_OK) {
+      okFired = true;
+      const wasAll = allTuned();
+      markTuned(si, true);
+      buzz(!wasAll && allTuned() ? [60, 80, 60, 80, 180] : 50);
+    }
+  } else {
+    okSince = 0;
+    okFired = false;
+    if (!offSince) offSince = t;
+    if (abs > OFF_CENTS && t - offSince >= HOLD_OFF) markTuned(si, false);
+  }
 }
 
 function showString(si) {
@@ -646,7 +775,12 @@ const PLUCK_LEN = 2.6;  // segundos que suena cada cuerda
 const pluckCache = new Map();
 let playback = null;    // { out, timers } mientras suena
 
-const playLabel = () => `▶ Escuchar las ${STRINGS.length} cuerdas`;
+const allTuned = () => tuned.size === STRINGS.length;
+function refreshPlay() {
+  if (playback) return;
+  $('play').textContent = allTuned() ? '✓ Todas afinadas · ▶ Escuchar' : `▶ Escuchar las ${STRINGS.length} cuerdas`;
+  $('play').classList.toggle('done', allTuned());
+}
 
 // Cuerda pulsada sintetizada (Karplus-Strong). El retardo fraccional (all-pass)
 // deja la nota exacta, sin el error de redondear el periodo a muestras enteras.
@@ -689,8 +823,9 @@ function pluckBuffer(midi) {
   return buffer;
 }
 
-function playStrings() {
-  if (playback) { stopStrings(); return; }
+// Toca las cuerdas indicadas (índices), una tras otra
+function playNotes(list) {
+  stopStrings();
   if (!ctx || ctx.state === 'closed') ctx = new (window.AudioContext || window.webkitAudioContext)();
   ctx.resume().catch(() => {});
   const out = ctx.createGain();
@@ -700,18 +835,19 @@ function playStrings() {
   out.connect(tone).connect(ctx.destination);
   const lead = 0.08, t0 = ctx.currentTime + lead;
   const timers = [];
-  STRINGS.forEach((s, i) => {
+  list.forEach((i, k) => {
     const node = ctx.createBufferSource();
-    node.buffer = pluckBuffer(s.midi);
+    node.buffer = pluckBuffer(STRINGS[i].midi);
     node.connect(out);
-    node.start(t0 + i * PLUCK_GAP);
-    timers.push(setTimeout(() => showString(i), (lead + i * PLUCK_GAP) * 1000));
+    node.start(t0 + k * PLUCK_GAP);
+    timers.push(setTimeout(() => showString(i), (lead + k * PLUCK_GAP) * 1000));
   });
-  timers.push(setTimeout(stopStrings, (lead + (STRINGS.length - 1) * PLUCK_GAP + PLUCK_LEN) * 1000));
+  timers.push(setTimeout(stopStrings, (lead + (list.length - 1) * PLUCK_GAP + PLUCK_LEN) * 1000));
   playback = { out, timers };
   // Mientras suena la referencia el afinador no escucha, para no reaccionar al altavoz
   clearNote();
-  $('hint').textContent = 'Así suenan bien afinadas';
+  $('hint').textContent = list.length > 1 ? 'Así suenan bien afinadas' : 'Así suena bien afinada';
+  $('play').classList.remove('done');
   $('play').textContent = '■ Parar';
   $('play').setAttribute('aria-pressed', 'true');
   document.body.classList.add('playing');
@@ -722,13 +858,13 @@ function stopStrings() {
   playback.timers.forEach(clearTimeout);
   try { playback.out.disconnect(); } catch (e) {}
   playback = null;
-  $('play').textContent = playLabel();
+  refreshPlay();
   $('play').setAttribute('aria-pressed', 'false');
   document.body.classList.remove('playing');
   clearNote();
   lastHeard = 0;
 }
-$('play').addEventListener('click', playStrings);
+$('play').addEventListener('click', () => playback ? stopStrings() : playNotes(STRINGS.map((_, i) => i)));
 
 function idle() {
   document.body.dataset.state = 'idle';
@@ -736,6 +872,8 @@ function idle() {
   $('readout').innerHTML = '&nbsp;';
   history = [];
   pending = 0;
+  okSince = offSince = 0;
+  okFired = false;
 }
 
 // Mantener la pantalla encendida mientras afinas
